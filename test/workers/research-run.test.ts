@@ -522,6 +522,63 @@ describe("cancelRun", () => {
 
     expect(await stub.cancelRun(run_id)).toEqual({ cancelled: false });
   });
+
+  it("records a failed run instead of rejecting waitUntil when client setup throws", async () => {
+    const secret = "synthetic-kagi-client-secret";
+    mocks.createKagiClient.mockImplementation(() => {
+      throw new Error(`client init failed: ${secret}`);
+    });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stub = researchStub();
+    try {
+      const { run_id } = await stub.createRun({ question: "q" });
+      await settle();
+      const state = await stub.getOutput(run_id);
+      expect(state?.status).toBe("failed");
+      expect(state?.error).not.toContain(secret);
+      expect(errors.mock.calls.every((args) => !JSON.stringify(args).includes(secret))).toBe(true);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("catches SQLite failure during failure-status persistence without rejecting waitUntil", async () => {
+    mocks.runPipeline.mockRejectedValue(new Error("pipeline boom"));
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const stub = researchStub();
+    try {
+      await runInDurableObject(stub, async (instance, state) => {
+        const waits: Promise<unknown>[] = [];
+        const origWaitUntil = state.waitUntil.bind(state);
+        const waitSpy = vi.spyOn(state, "waitUntil").mockImplementation((promise: Promise<unknown>) => {
+          waits.push(promise);
+          origWaitUntil(promise);
+        });
+        const origExec = state.storage.sql.exec.bind(state.storage.sql);
+        const execSpy = vi.spyOn(state.storage.sql, "exec").mockImplementation((query: string, ...args: unknown[]) => {
+          if (query.startsWith("UPDATE runs SET status = ?, error = ?")) {
+            throw new Error("synthetic sqlite disk full");
+          }
+          return origExec(query, ...args);
+        });
+        try {
+          await instance.createRun({ question: "q" });
+          expect(waits).toHaveLength(1);
+          await expect(Promise.all(waits)).resolves.toEqual([undefined]);
+          expect(
+            errors.mock.calls.some((args) =>
+              String(args[0] ?? "").includes("research run failure status write failed"),
+            ),
+          ).toBe(true);
+        } finally {
+          execSpy.mockRestore();
+          waitSpy.mockRestore();
+        }
+      });
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });
 
 describe("waitForRun", () => {

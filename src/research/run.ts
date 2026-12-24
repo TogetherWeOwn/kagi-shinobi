@@ -34,7 +34,7 @@ function newRunId(): string {
 export class ResearchRun extends DurableObject<Env> {
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.ctx.blockConcurrencyWhile(async () => {
+    void this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(
         `CREATE TABLE IF NOT EXISTS ${TABLE} (
           run_id TEXT PRIMARY KEY,
@@ -86,8 +86,14 @@ export class ResearchRun extends DurableObject<Env> {
       state.created_at,
       state.updated_at,
     );
-    // Kick off the pipeline in the background so createRun returns fast.
-    this.ctx.waitUntil(this.executePipeline(state));
+    this.ctx.waitUntil(
+      this.executePipeline(state).catch((err: unknown) => {
+        logError("research run background handler failed", {
+          run_id: state.run_id,
+          error: err instanceof Error ? "untyped error" : "unknown",
+        });
+      }),
+    );
     return { run_id };
   }
 
@@ -121,8 +127,6 @@ export class ResearchRun extends DurableObject<Env> {
   // --- internals ---
 
   private async executePipeline(initial: ResearchRunState): Promise<void> {
-    const client = createKagiClient(this.env);
-    await this.updateStatus(initial.run_id, "planning");
     // A RESOLVED pipeline returns its residual on the result object, but the
     // result is scoped to this try — if the terminal `done` write itself
     // throws, the catch sees only an untagged SQL exception. Hold the settled
@@ -130,6 +134,8 @@ export class ResearchRun extends DurableObject<Env> {
     // exactly once.
     let settledResidual = 0;
     try {
+      const client = createKagiClient(this.env);
+      await this.updateStatus(initial.run_id, "planning");
       const result = await runPipeline(
         client,
         initial,
@@ -190,14 +196,18 @@ export class ResearchRun extends DurableObject<Env> {
       // this fold can never double-add. Unrecorded spend must not die with
       // the exception.
       const residual = unrecordedCentsOf(err) + settledResidual;
-      this.ctx.storage.sql.exec(
-        `UPDATE ${TABLE} SET status = ?, error = ?, cost_cents = cost_cents + ?, updated_at = ? WHERE run_id = ?`,
-        status,
-        stored,
-        residual,
-        new Date().toISOString(),
-        initial.run_id,
-      );
+      try {
+        this.ctx.storage.sql.exec(
+          `UPDATE ${TABLE} SET status = ?, error = ?, cost_cents = cost_cents + ?, updated_at = ? WHERE run_id = ?`,
+          status,
+          stored,
+          residual,
+          new Date().toISOString(),
+          initial.run_id,
+        );
+      } catch {
+        logError("research run failure status write failed", { run_id: initial.run_id });
+      }
     }
   }
 

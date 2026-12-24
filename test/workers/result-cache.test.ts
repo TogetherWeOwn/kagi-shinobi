@@ -590,4 +590,35 @@ describe("scheduled() purge", () => {
 
     expect((await shared.stats()).entries).toBe(before - 1);
   });
+
+  it("catches a purge RPC rejection in waitUntil without leaking error text", async () => {
+    const secret = "synthetic-kagi-session-secret";
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const fakeEnv = {
+      ...env,
+      RESULT_CACHE: {
+        idFromName: () => "id" as unknown as DurableObjectId,
+        get: () => ({
+          purge: () => Promise.reject(new Error(`purge failed with ${secret}`)),
+        }),
+      },
+    } as unknown as typeof env;
+    const waits: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => {
+        waits.push(promise);
+      },
+    } as unknown as ExecutionContext;
+    try {
+      await worker.scheduled({} as ScheduledController, fakeEnv, ctx);
+      expect(waits).toHaveLength(1);
+      await expect(Promise.all(waits)).resolves.toEqual([undefined]);
+      expect(errors).toHaveBeenCalledTimes(1);
+      const logged = String(errors.mock.calls[0]?.[0] ?? "");
+      expect(logged).toContain("result cache purge failed");
+      expect(logged).not.toContain(secret);
+    } finally {
+      errors.mockRestore();
+    }
+  });
 });

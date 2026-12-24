@@ -55,7 +55,7 @@ const REFRESH_LEASE = "refresh";
 export class Meter extends DurableObject<Env> {
   constructor(state: DurableObjectState, env: Env) {
     super(state, env);
-    this.ctx.blockConcurrencyWhile(async () => {
+    void this.ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(
         `CREATE TABLE IF NOT EXISTS rate (
           bucket INTEGER NOT NULL,

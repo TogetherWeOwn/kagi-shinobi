@@ -14,6 +14,7 @@ import { ResearchRun } from "./research/run.js";
 import { Meter } from "./meter/meter.js";
 import { ResultCache } from "./cache/store.js";
 import { resultCacheStub } from "./cache/read-through.js";
+import { logError } from "./util/log.js";
 
 export { ResearchRun, Meter, ResultCache };
 
@@ -99,6 +100,14 @@ export default {
   // so Kagi results stay transient. ADR 0017.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const stub = resultCacheStub(env);
-    if (stub) ctx.waitUntil(stub.purge(Date.now()));
+    if (stub) {
+      ctx.waitUntil(
+        stub.purge(Date.now()).catch((err: unknown) => {
+          logError("result cache purge failed", {
+            error: err instanceof Error ? "untyped error" : "unknown",
+          });
+        }),
+      );
+    }
   },
 } satisfies ExportedHandler<Env>;
