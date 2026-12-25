@@ -38,73 +38,184 @@ lock_path="$lock_dir/$lock_key.lock"
 exec 9>>"$lock_path" || exit 126
 flock 9 || exit 126
 
+set +m
 active_pid=""
-active_pgid=""
+active_log=""
 tmp_dir=""
 
-pid_alive() {
-  local p="$1" stat_line state
-  kill -0 "$p" 2>/dev/null || return 1
-  if [ -r "/proc/$p/stat" ]; then
-    stat_line="$(cat "/proc/$p/stat" 2>/dev/null || true)"
-    state="${stat_line##*) }"
-    case "$state" in
-      Z*) return 1 ;;
-    esac
-  fi
-  return 0
+read_proc_stat() {
+  local f="$1" raw="" rest
+  [ -r "$f" ] || return 1
+  IFS= read -r -d "" raw < "$f" 2>/dev/null || [ -n "$raw" ] || return 1
+  PROC_PID="${raw%% *}"
+  rest="${raw##*) }"
+  read -r PROC_STATE PROC_PPID _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ PROC_START _ <<< "$rest"
+  [ -n "${PROC_STATE:-}" ] && [ -n "${PROC_PPID:-}" ] && [ -n "${PROC_START:-}" ]
 }
 
 stop_active() {
-  local sig="${1:-TERM}" i
-  if [ -z "$active_pid" ] && [ -z "$active_pgid" ]; then
+  local sig="${1:-TERM}" i p ch cur qidx self_ok=0
+  if [ -z "$active_pid" ]; then
     return 0
   fi
-  if [ -n "$active_pgid" ]; then
-    kill "-$sig" -- "-$active_pgid" 2>/dev/null || { [ -n "$active_pid" ] && kill "-$sig" "$active_pid" 2>/dev/null; } || true
-  elif [ -n "$active_pid" ]; then
-    kill "-$sig" "$active_pid" 2>/dev/null || true
+  if [ -r "/proc/$$/stat" ]; then
+    self_ok=1
   fi
-  i=0
-  while [ "$i" -lt 50 ]; do
-    if [ -n "$active_pid" ] && ! pid_alive "$active_pid"; then
-      wait "$active_pid" 2>/dev/null || true
-      active_pid=""
+  if [ "$self_ok" -eq 0 ]; then
+    kill "-$sig" "$active_pid" 2>/dev/null || true
+    if [ "$sig" != "TERM" ]; then
+      kill -TERM "$active_pid" 2>/dev/null || true
     fi
-    if [ -z "$active_pid" ] && { [ -z "$active_pgid" ] || ! kill -0 -- "-$active_pgid" 2>/dev/null; }; then
+    i=0
+    while [ "$i" -lt 30 ]; do
+      kill -0 "$active_pid" 2>/dev/null || break
+      sleep 0.1
+      i=$((i + 1))
+    done
+    if kill -0 "$active_pid" 2>/dev/null; then
+      kill -KILL "$active_pid" 2>/dev/null || true
+      i=0
+      while [ "$i" -lt 20 ]; do
+        kill -0 "$active_pid" 2>/dev/null || break
+        sleep 0.1
+        i=$((i + 1))
+      done
+    fi
+    wait "$active_pid" 2>/dev/null || true
+    active_pid=""
+    return 0
+  fi
+
+  declare -A seen_start=()
+  declare -A signaled=()
+  declare -A children=()
+  declare -A states=()
+  declare -A starts=()
+  declare -A in_living=()
+  local -a queue=() living=()
+  local f
+
+  scan_living() {
+    children=()
+    states=()
+    starts=()
+    in_living=()
+    queue=()
+    living=()
+    for f in /proc/[0-9]*/stat; do
+      read_proc_stat "$f" || continue
+      states["$PROC_PID"]="$PROC_STATE"
+      starts["$PROC_PID"]="$PROC_START"
+      children["$PROC_PPID"]="${children["$PROC_PPID"]:-} $PROC_PID"
+    done
+    if [ -n "$active_pid" ]; then
+      if [ -n "${starts[$active_pid]:-}" ]; then
+        if [ -z "${seen_start[$active_pid]:-}" ]; then
+          seen_start["$active_pid"]="${starts[$active_pid]}"
+        fi
+        if [ "${seen_start[$active_pid]}" = "${starts[$active_pid]}" ] && [ "${states[$active_pid]:-Z}" != "Z" ]; then
+          queue+=("$active_pid")
+          in_living["$active_pid"]=1
+        fi
+      fi
+    fi
+    for p in "${!seen_start[@]}"; do
+      if [ -n "${in_living[$p]:-}" ]; then
+        continue
+      fi
+      if [ "${starts[$p]:-}" = "${seen_start[$p]}" ] && [ "${states[$p]:-Z}" != "Z" ]; then
+        queue+=("$p")
+        in_living["$p"]=1
+      fi
+    done
+    qidx=0
+    while [ "$qidx" -lt "${#queue[@]}" ]; do
+      cur="${queue[$qidx]}"
+      qidx=$((qidx + 1))
+      living+=("$cur")
+      for ch in ${children["$cur"]:-}; do
+        [ -n "${in_living[$ch]:-}" ] && continue
+        [ -n "${starts[$ch]:-}" ] || continue
+        if [ -n "${seen_start[$ch]:-}" ] && [ "${seen_start[$ch]}" != "${starts[$ch]}" ]; then
+          continue
+        fi
+        seen_start["$ch"]="${starts[$ch]}"
+        if [ "${states[$ch]:-Z}" != "Z" ]; then
+          queue+=("$ch")
+          in_living["$ch"]=1
+        fi
+      done
+    done
+  }
+
+  scan_living
+  for p in "${living[@]}"; do
+    kill "-$sig" "$p" 2>/dev/null || true
+    if [ "$sig" != "TERM" ]; then
+      kill -TERM "$p" 2>/dev/null || true
+    fi
+    signaled["$p"]="${seen_start[$p]}"
+  done
+
+  i=0
+  while [ "$i" -lt 30 ]; do
+    scan_living
+    if [ -n "$active_pid" ]; then
+      if [ -z "${states[$active_pid]:-}" ] || [ "${states[$active_pid]}" = "Z" ] || [ "${starts[$active_pid]:-}" != "${seen_start[$active_pid]:-}" ]; then
+        wait "$active_pid" 2>/dev/null || true
+        active_pid=""
+      fi
+    fi
+    for p in "${living[@]}"; do
+      if [ "${signaled[$p]:-}" != "${seen_start[$p]}" ]; then
+        kill "-$sig" "$p" 2>/dev/null || true
+        if [ "$sig" != "TERM" ]; then
+          kill -TERM "$p" 2>/dev/null || true
+        fi
+        signaled["$p"]="${seen_start[$p]}"
+      fi
+    done
+    if [ -z "$active_pid" ] && [ "${#living[@]}" -eq 0 ]; then
       break
     fi
     sleep 0.1
     i=$((i + 1))
   done
-  if [ -n "$active_pid" ] || { [ -n "$active_pgid" ] && kill -0 -- "-$active_pgid" 2>/dev/null; }; then
-    if [ -n "$active_pgid" ]; then
-      kill -KILL -- "-$active_pgid" 2>/dev/null || { [ -n "$active_pid" ] && kill -KILL "$active_pid" 2>/dev/null; } || true
-    elif [ -n "$active_pid" ]; then
-      kill -KILL "$active_pid" 2>/dev/null || true
-    fi
+
+  scan_living
+  if [ -n "$active_pid" ] || [ "${#living[@]}" -gt 0 ]; then
     i=0
-    while [ "$i" -lt 10 ]; do
-      if [ -n "$active_pid" ] && ! pid_alive "$active_pid"; then
-        wait "$active_pid" 2>/dev/null || true
-        active_pid=""
+    while [ "$i" -lt 20 ]; do
+      for p in "${living[@]}"; do
+        kill -KILL "$p" 2>/dev/null || true
+      done
+      if [ -n "$active_pid" ]; then
+        if [ -z "${states[$active_pid]:-}" ] || [ "${states[$active_pid]}" = "Z" ] || [ "${starts[$active_pid]:-}" != "${seen_start[$active_pid]:-}" ]; then
+          wait "$active_pid" 2>/dev/null || true
+          active_pid=""
+        fi
       fi
-      if [ -z "$active_pid" ] && { [ -z "$active_pgid" ] || ! kill -0 -- "-$active_pgid" 2>/dev/null; }; then
+      if [ -z "$active_pid" ] && [ "${#living[@]}" -eq 0 ]; then
         break
       fi
       sleep 0.1
+      scan_living
       i=$((i + 1))
     done
   fi
+
   if [ -n "$active_pid" ]; then
     wait "$active_pid" 2>/dev/null || true
+    active_pid=""
   fi
-  active_pid=""
-  active_pgid=""
 }
 
 cleanup() {
   stop_active TERM
+  if [ -n "$active_log" ]; then
+    rm -f -- "$active_log"
+    active_log=""
+  fi
   if [ -n "$tmp_dir" ]; then
     cd "$repo_root" 2>/dev/null || true
     rm -rf -- "$tmp_dir"
@@ -116,6 +227,11 @@ on_signal() {
   local sig="$1"
   trap '' TERM INT HUP
   stop_active "$sig"
+  if [ -n "$active_log" ]; then
+    cat "$active_log" 2>/dev/null || true
+    rm -f -- "$active_log"
+    active_log=""
+  fi
   if [ -n "$tmp_dir" ]; then
     cd "$repo_root" 2>/dev/null || true
     rm -rf -- "$tmp_dir"
@@ -128,22 +244,32 @@ on_signal() {
 
 run_supervised() {
   local rc
-  if command -v setsid >/dev/null 2>&1; then
-    setsid "$@" 9>&- &
-    active_pid=$!
-    active_pgid="$active_pid"
-  else
-    "$@" 9>&- &
-    active_pid=$!
-    active_pgid=""
-  fi
+  "$@" &
+  active_pid=$!
   if wait "$active_pid"; then
     rc=0
   else
     rc=$?
   fi
   active_pid=""
-  active_pgid=""
+  return "$rc"
+}
+
+run_supervised_logged() {
+  local log_path="$1" rc
+  shift
+  [ -n "$log_path" ] && [ ! -L "$log_path" ] || return 126
+  : > "$log_path" || return 126
+  active_log="$log_path"
+  "$@" > "$log_path" 2>&1 &
+  active_pid=$!
+  if wait "$active_pid"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  active_pid=""
+  cat "$log_path" 2>/dev/null || true
   return "$rc"
 }
 
@@ -278,6 +404,28 @@ process.stdout.write(crypto.createHash("sha256").update(data).digest("hex") + "\
 ' -- "$1" 9>&-
 }
 
+is_download_outage() {
+  node --input-type=commonjs -e '
+const fs = require("node:fs");
+const [pm, logPath] = process.argv.slice(1);
+const raw = fs.readFileSync(logPath, "utf8");
+const clean = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r\n?/g, "\n");
+const lines = clean.split("\n").map((l) => l.replace(/^[\s\u2009]+/, ""));
+if (pm === "npm") {
+  const hardFail = /^npm (?:error|ERR!) code (?:EUSAGE|EJSONPARSE|EINTEGRITY|ENOLOCK|ERESOLVE|EOVERRIDE|E404|EBADENGINE|EBADPLATFORM|EISDIR|ENOENT)\s*$/;
+  const outage = /^npm (?:error|ERR!) code (?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|EPIPE|FETCH_ERROR|E429|E500|E502|E503|E504)\s*$/;
+  process.exit(!lines.some((l) => hardFail.test(l)) && lines.some((l) => outage.test(l)) ? 0 : 1);
+}
+if (pm === "pnpm") {
+  const hasUpToDate = lines.some((l) => l === "Lockfile is up to date, resolution step is skipped");
+  const hardFail = /(?:ERR_PNPM_OUTDATED_LOCKFILE|ERR_PNPM_NO_LOCKFILE|ERR_PNPM_BROKEN_LOCKFILE|ERR_PNPM_LOCKFILE_|ERR_PNPM_TARBALL_INTEGRITY|ERR_PNPM_NO_MATURE_MATCHING_VERSION|ERR_PNPM_INVALID_WORKSPACE|ERR_PNPM_BAD_PM_VERSION|ERR_PNPM_UNEXPECTED_PKG_NAME|ERR_PNPM_FETCH_404)/;
+  const outage = /^(?:ERR_PNPM_FETCH_(?:429|500|502|503|504)|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_TARBALL_FETCH|ERR_PNPM_NO_OFFLINE_(?:TARBALL|META)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|ERR_SOCKET_TIMEOUT|FetchError:)/;
+  process.exit(hasUpToDate && !lines.some((l) => hardFail.test(l)) && lines.some((l) => outage.test(l)) ? 0 : 1);
+}
+process.exit(1);
+' -- "$1" "$2" 9>&-
+}
+
 if [ -L node_modules ]; then
   echo "agent-check.sh: refusing symlinked node_modules" >&2
   exit 126
@@ -298,7 +446,25 @@ fi
 
 if [ "$need_install" -eq 1 ]; then
   rm -f -- "$stamp_file" "$stamp_file.tmp" "node_modules/.agent-check-lock.sha256" 2>/dev/null || true
-  run_supervised npm ci --include=dev --no-audit --no-fund
+  install_log="$lock_dir/$lock_key.install.log"
+  if run_supervised_logged "$install_log" npm ci --include=dev --no-audit --no-fund; then
+    install_rc=0
+  else
+    install_rc=$?
+  fi
+  if [ "$install_rc" -ne 0 ]; then
+    if [ "$install_rc" -lt 128 ] && is_download_outage "npm" "$install_log"; then
+      echo "agent-check.sh: package download/registry outage (exit $install_rc); exiting 126" >&2
+      rm -f -- "$install_log"
+      active_log=""
+      exit 126
+    fi
+    rm -f -- "$install_log"
+    active_log=""
+    exit "$install_rc"
+  fi
+  rm -f -- "$install_log"
+  active_log=""
   [ -d node_modules ] && [ ! -L node_modules ] && [ -f "$meta_file" ] && [ ! -L "$meta_file" ] || exit 126
   if [ ! -x node_modules/.bin/tsc ] || [ ! -x node_modules/.bin/vitest ] || [ ! -x node_modules/.bin/wrangler ]; then
     echo "agent-check.sh: required tool binary missing after install" >&2
